@@ -533,11 +533,15 @@ describe("governance 그룹: 존별 등록", () => {
     const gov = captureGovernance("gov");
     expect(gov.some((n) => n.startsWith("ncloud_advisor_"))).toBe(false);
     // 공공존 2026-10-22: Sub Account v2 는 v1 도구 이름을 모두 재사용하므로, Cloud Advisor 를 뺀 pub 집합은 gov 에 전부 있다.
+    // 2026-12-01 역할 도구 확장(v1 16개 + v2 11개)도 같은 이름을 쓴다 — 일괄 상태·Account 대상 조회·역할 태그·전환 가능 역할.
     for (const t of pub.filter((n) => !n.startsWith("ncloud_advisor_"))) expect(gov).toContain(t);
     // v2·SSO 로 늘어난 도구는 pub 에 없다.
     const added = gov.filter((n) => !pub.includes(n));
     expect(added).toContain("ncloud_update_sub_account");
     expect(added).toContain("ncloud_sso_list_users");
+    // v2 에만 있는 전환 가능 역할 단건 조회·단건 삭제.
+    expect(added).toContain("ncloud_get_switchable_role");
+    expect(added).toContain("ncloud_delete_switchable_role");
     expect(new Set(gov).size).toBe(gov.length); // v1/v2 중복 등록 없음
   });
   it("pub·fin: SSO 미등록(공공존 전용)", () => {

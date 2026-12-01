@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.3.0] - 2026-12-01
+
+> **IAM role management in all three zones.** The Sub Account tools for the Public and Financial zones could create and delete roles but not attach policies to them, so a role made through MCP granted nothing until finished in the console. All role operations of the Sub Account API guide are now available. The Government zone (Sub Account API v2) already had policy and target tools and now gets the remaining eleven role operations of its guide. Tool names are the same in every zone; IDs follow each API (`roleNo` in the Public and Financial zones, the role UUID `roleId` in the Government zone).
+
+### Added
+**Government zone** (Sub Account API v2): `ncloud_set_roles_status` (1-100 roles, atomic), `ncloud_get_role_target_account`, `ncloud_list_role_tags` / `ncloud_add_role_tag` / `ncloud_remove_role_tag`, and switchable roles `ncloud_list_switchable_roles`, `ncloud_get_switchable_role`, `ncloud_register_switchable_role`, `ncloud_update_switchable_role` (keeps the current description when omitted, since the API replaces it), `ncloud_delete_switchable_role`, `ncloud_delete_switchable_roles`. Checked against the guide only — not run against the Government zone.
+
+**Public and Financial zones** (Sub Account API v1):
+- `ncloud_get_role_detail`, `ncloud_update_role`, `ncloud_set_role_status`, `ncloud_set_roles_status` (several roles at once).
+- `ncloud_attach_policy_to_role`, `ncloud_detach_policy_from_role`.
+- Account role targets: `ncloud_get_role_target_account` (adds a "no target account" note when the API returns only `{success:true}`, as it does for roles with no target and for Server roles), `ncloud_attach_role_account` (`isMyAccount`, or `accountName` + `loginId` for another main account), `ncloud_detach_role_account`.
+- Role tags: `ncloud_list_role_tags`, `ncloud_add_role_tag`, `ncloud_remove_role_tag`.
+- Switchable roles (Sub Account keys only): `ncloud_list_switchable_roles`, `ncloud_register_switchable_role`, `ncloud_update_switchable_role`, `ncloud_delete_switchable_roles`. Display names are 3-30 characters for both register and update.
+- Detach, remove and delete tools ask for `confirm=true`.
+
+### Changed
+- `ncloud_update_role` reads the current role and keeps every value you do not pass. The API requires the role type and rejects a request without the role name, although the guide marks the name as optional.
+- `ncloud_create_role` points to the new tools instead of saying policies cannot be attached through MCP. Server and Service role targets are still console-only: the v1 guide documents only Account targets.
+
+Checked live in the Public zone on 2026-12-01 with temporary roles: a Server role got `NCP_CONTAINER_REGISTRY_VIEWER` attached and detached, its description, tags and active state changed and read back; an Account role targeted the caller's own account, changed its session expiration and was detached. Both roles were deleted afterwards.
+
 ## [3.2.0] - 2026-11-26
 
 > **Ncloud Storage conditional requests and bucket-owner checks** (Public zone release of 2026-11-24, missed in 3.1.0). The Government zone guide does not have them yet, so only `delete_objects` changes there (its guide already lists the per-object ETag).

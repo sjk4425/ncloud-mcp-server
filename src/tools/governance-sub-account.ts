@@ -5,6 +5,7 @@ import { defineTool } from "./_tool.js";
 import { reqField } from "./_zod.js";
 import { L } from "./_messages.js";
 import { dryRunPreview } from "./_dryrun.js";
+import { registerRoleManagementTools } from "./governance-sub-account-role.js";
 
 /** 태그 맵(리소스당 최대 20개). Sub Account API는 tags를 `{key: value}` Map으로 받는다. */
 const TAGS_SCHEMA = z
@@ -633,14 +634,16 @@ export function registerSubAccountTools(server: McpServer, client: NcloudClient)
   defineTool(
     server,
     "ncloud_create_role",
-    "Create a new IAM role. A role is only a container for policies: creating it grants nothing until policies are attached (POST /api/v1/roles/{roleNo}/policies) and a role target is set (POST /api/v1/roles/{roleNo}/entities/account for Account roles, /entities for Server and Service roles) — those endpoints have no MCP tool yet. Use dryRun=true to preview without creating.",
+    "Create a new IAM role. A role is only a container for policies: creating it grants nothing until policies are attached with ncloud_attach_policy_to_role (check with ncloud_get_role_detail). " +
+      "Account roles also need a target account — ncloud_attach_role_account. Server/Service role targets are not documented in the v1 Sub Account API guide (no MCP tool); set them in the console. " +
+      "Use dryRun=true to preview without creating.",
     {
       roleName: z.string(reqField("roleName")).describe("Role name (3-100 chars: Korean/Japanese/English letters, digits, '.', '_', '-'; must start with a letter)"),
       roleType: z.enum(["Server", "Account", "Service"]).describe("Role type: Server (VPC server resource, no access key needed), Account (grants the main account's console/portal access to a sub account via role switching), Service (inter-service access)"),
       sessionExpirationSec: z.union([z.literal(600), z.literal(1800), z.literal(3600), z.literal(10800)]).optional().describe("Session expiration time in seconds: 600, 1800, 3600, or 10800. REQUIRED when roleType is Account"),
       descCont: z.string().optional().describe("Description of the role (0-300 bytes)"),
       tags: TAGS_SCHEMA,
-      isMyAccount: z.boolean().optional().describe("⚠️ Ignored — createRole has no isMyAccount field, so this value is NOT sent. It belongs to the separate 'add Account role target' API (POST /api/v1/roles/{roleNo}/entities/account). Kept only for backward compatibility"),
+      isMyAccount: z.boolean().optional().describe("⚠️ Ignored — createRole has no isMyAccount field, so this value is NOT sent. Set the Account role target with ncloud_attach_role_account after creating the role. Kept only for backward compatibility"),
       dryRun: z.boolean().optional().default(false).describe("If true, returns a preview without actually creating the role"),
     },
     async (params) => {
@@ -706,6 +709,8 @@ export function registerSubAccountTools(server: McpServer, client: NcloudClient)
     },
     { destructive: { message: (params) => `⚠️ This will permanently delete IAM Role [${params.roleNo}].\n\nTo execute, call this tool again with confirm=true.` } }
   );
+
+  registerRoleManagementTools(server, client);
 
   // ─── Login Alias (sub-account login access key) ────────────────────────────
   // Guides management-subaccount-getloginalias (GET /api/v1/login-alias) and management-subaccount-putloginalias

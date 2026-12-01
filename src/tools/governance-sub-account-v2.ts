@@ -1010,4 +1010,163 @@ export function registerSubAccountV2Tools(server: McpServer, client: NcloudClien
       },
     }
   );
+
+  registerRoleExtraV2Tools(server, client);
+}
+
+/**
+ * 공공존 v2 역할 오퍼레이션 중 v2.2.0 에서 빠졌던 11개(2026-12-01 추가, 가이드 gov-iam-v2-role-* 2026-10-22 판 대조).
+ * 도구 이름은 민간·금융존 v1(governance-sub-account-role.ts)과 맞추고, 식별자·경로·응답은 v2 규격(roleId UUID,
+ * POST add-tags/remove-tags/batch-delete, 성공 204)을 따른다. 공공존 키가 없어 라이브 미검증.
+ */
+function registerRoleExtraV2Tools(server: McpServer, client: NcloudClient): void {
+  const DISABLE_NOTE =
+    "Deactivating a role has side effects: a Server role's access key stops working, an Account role logs out switched sub accounts, and applications using a Service role may break.";
+
+  defineTool(
+    server,
+    "ncloud_set_roles_status",
+    `Activate or deactivate several IAM roles at once (POST /roles/change-status, 1-100 role IDs). Atomic: if any role cannot be changed, none are, and per-role reasons come back in a failures body. ${DISABLE_NOTE}`,
+    {
+      roleIds: z.array(z.string()).describe("Role IDs (UUID), 1-100, no duplicates"),
+      active: z.boolean(reqField("active")).describe("true: activate, false: deactivate"),
+    },
+    async (params) => {
+      const r = resolveIds("roleIds", 100, params.roleIds);
+      if ("error" in r) return r.error;
+      return client.requestRaw("POST", `${BASE}/roles/change-status`, undefined, { roleIds: r.ids, active: params.active });
+    }
+  );
+
+  defineTool(
+    server,
+    "ncloud_get_role_target_account",
+    "Get the target account of an Account role (GET /roles/{roleId}/account): ownAccount, accountName and loginId (both masked). 404 NotFound when no target account is set.",
+    { roleId: ROLE_ID },
+    async (params) => client.requestRaw("GET", `${BASE}/roles/${enc(params.roleId)}/account`)
+  );
+
+  // ─── 역할 태그 ────────────────────────────────────────────────────────────
+
+  const tagShape = {
+    roleId: ROLE_ID,
+    tagKey: z.string(reqField("tagKey")).min(1).describe("Tag key"),
+    tagValue: z.string(reqField("tagValue")).describe("Tag value"),
+  };
+
+  defineTool(
+    server,
+    "ncloud_list_role_tags",
+    "List the tags of an IAM role (GET /roles/{roleId}/tags): tagKey, tagValue, tagDisplay.",
+    {
+      roleId: ROLE_ID,
+      pageNo: PAGE_NO,
+      pageSize: PAGE_SIZE,
+      sort: sortSchema("tagKey, tagValue", '["tagKey,asc"]'),
+    },
+    async (params) =>
+      client.requestRaw("GET", withQuery(`${BASE}/roles/${enc(params.roleId)}/tags`, { pageNo: params.pageNo, pageSize: params.pageSize, sort: params.sort }))
+  );
+
+  defineTool(
+    server,
+    "ncloud_add_role_tag",
+    "Add a tag to an IAM role (POST /roles/{roleId}/add-tags). Returns 204 on success.",
+    tagShape,
+    async (params) => client.requestRaw("POST", `${BASE}/roles/${enc(params.roleId)}/add-tags`, undefined, { tagKey: params.tagKey, tagValue: params.tagValue })
+  );
+
+  defineTool(
+    server,
+    "ncloud_remove_role_tag",
+    "⚠️ Destructive: Remove a tag from an IAM role (POST /roles/{roleId}/remove-tags). Set confirm=true to execute.",
+    tagShape,
+    async (params) => client.requestRaw("POST", `${BASE}/roles/${enc(params.roleId)}/remove-tags`, undefined, { tagKey: params.tagKey, tagValue: params.tagValue }),
+    { destructive: { message: (p) => `⚠️ This will remove tag [${p.tagKey}:${p.tagValue}] from role [${p.roleId}].\n\nTo execute, call this tool again with confirm=true.` } }
+  );
+
+  // ─── 전환 가능 역할 (Sub Account 전용 — 메인 계정 호출은 403 AccessDenied) ───────
+
+  const SUB_ONLY = "Sub Account keys only (a main-account key gets 403 AccessDenied).";
+  /** 가이드 createSwitchableRole: 문자로 시작, 문자·숫자·'.', '-', '_', 3~30자. */
+  const displayName = z.string(reqField("displayName")).regex(/^\p{L}[\p{L}\p{N}._-]{2,29}$/u, {
+    message: L({
+      ko: "잘못된 파라미터: displayName 은 3~30자의 문자·숫자·'.', '-', '_' 이며 문자로 시작해야 합니다.",
+      en: "Invalid parameter: displayName must be 3-30 chars of letters, digits, '.', '-', '_', starting with a letter.",
+    }),
+  }).describe("Display name (3-30 chars; letters, digits, '.', '-', '_'; starts with a letter)");
+  const description = z.string().max(300).optional().describe("Description (0-300 chars)");
+
+  defineTool(
+    server,
+    "ncloud_list_switchable_roles",
+    `List the roles the calling sub account can switch to (GET /switchable-roles): roleId, roleNrn, displayName, description, switched. ${SUB_ONLY}`,
+    {},
+    async () => client.requestRaw("GET", `${BASE}/switchable-roles`)
+  );
+
+  defineTool(
+    server,
+    "ncloud_get_switchable_role",
+    `Get one switchable role of the calling sub account (GET /switchable-roles/{roleId}). 404 NotFound if it is not registered. ${SUB_ONLY}`,
+    { roleId: ROLE_ID },
+    async (params) => client.requestRaw("GET", `${BASE}/switchable-roles/${enc(params.roleId)}`)
+  );
+
+  defineTool(
+    server,
+    "ncloud_register_switchable_role",
+    `Register an Account role the calling sub account can switch to (POST /switchable-roles). 409 AlreadyExists if already registered. ${SUB_ONLY}`,
+    {
+      roleNrn: z.string(reqField("roleNrn")).max(128).regex(/^nrn:[\w]+:[\w]+:[\w*]*:\d{1,20}:[\w\-_:./=]+$/, {
+        message: L({ ko: "잘못된 파라미터: roleNrn 형식이 아닙니다(예: nrn:GOV:IAM::<accountNo>:Role/<uuid>).", en: "Invalid parameter: not a role NRN (e.g. nrn:GOV:IAM::<accountNo>:Role/<uuid>)." }),
+      }).describe("NRN of the Account role, as given by the main account (e.g. nrn:GOV:IAM::<accountNo>:Role/<roleId>)"),
+      displayName,
+      description,
+    },
+    async (params) => {
+      const body: Record<string, unknown> = { roleNrn: params.roleNrn, displayName: params.displayName };
+      if (params.description !== undefined) body.description = params.description;
+      return client.requestRaw("POST", `${BASE}/switchable-roles`, undefined, body);
+    }
+  );
+
+  defineTool(
+    server,
+    "ncloud_update_switchable_role",
+    `Change the display name and description of a switchable role (PUT /switchable-roles/{roleId}). The API replaces both fields and clears a description that is not sent, so this tool keeps the current description when you omit it. ${SUB_ONLY}`,
+    { roleId: ROLE_ID, displayName, description },
+    async (params) => {
+      let desc = params.description;
+      if (desc === undefined) {
+        const current: any = await client.requestRaw("GET", `${BASE}/switchable-roles/${enc(params.roleId)}`);
+        if (typeof current?.description === "string") desc = current.description;
+      }
+      const body: Record<string, unknown> = { displayName: params.displayName };
+      if (desc !== undefined) body.description = desc;
+      return client.requestRaw("PUT", `${BASE}/switchable-roles/${enc(params.roleId)}`, undefined, body);
+    }
+  );
+
+  defineTool(
+    server,
+    "ncloud_delete_switchable_role",
+    `⚠️ Destructive: Remove one role from the calling sub account's switchable list (DELETE /switchable-roles/{roleId}). The role itself is not deleted. 409 ResourceInUse while switched into it. ${SUB_ONLY} Set confirm=true to execute.`,
+    { roleId: ROLE_ID },
+    async (params) => client.requestRaw("DELETE", `${BASE}/switchable-roles/${enc(params.roleId)}`),
+    { destructive: { message: (p) => `⚠️ This will remove switchable role [${p.roleId}] from your list.\n\nTo execute, call this tool again with confirm=true.` } }
+  );
+
+  defineTool(
+    server,
+    "ncloud_delete_switchable_roles",
+    `⚠️ Destructive: Remove several roles (1-100) from the calling sub account's switchable list (POST /switchable-roles/batch-delete). Atomic. The roles themselves are not deleted. ${SUB_ONLY} Set confirm=true to execute.`,
+    { roleIds: z.array(z.string()).describe("Role IDs (UUID), 1-100, no duplicates") },
+    async (params) => {
+      const r = resolveIds("roleIds", 100, params.roleIds);
+      if ("error" in r) return r.error;
+      return client.requestRaw("POST", `${BASE}/switchable-roles/batch-delete`, undefined, { roleIds: r.ids });
+    },
+    { destructive: { message: (p) => `⚠️ This will remove [${(p.roleIds ?? []).join(", ")}] from your switchable roles.\n\nTo execute, call this tool again with confirm=true.` } }
+  );
 }
