@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.4.0] - 2026-12-13
+
+> **AMD server specs in KR-1/KR-2, and Transit VPC Connect as a route target.** Ncloud ends sale of KVM Intel server specs in the Public zone's KR-1 and KR-2 on 2026-12-28 (Ncloud notices 2345 for servers and 2350 for NKS). The tools that pick a server spec now point to the AMD specs, and warn when an Intel spec is given.
+
+### Added
+- `cpuVendor` (`AMD` | `INTEL`) on `ncloud_get_server_specs` and `ncloud_nks_get_server_specs` filters the returned list on the client. AMD specs end in `-g3a` and their product code contains `.AMD.`; `cpuArchitectureType` is `X86_64` for both and cannot tell them apart.
+
+### Changed
+- Public zone: `ncloud_create_server`, `ncloud_create_launch_config`, `ncloud_nks_create_cluster` and `ncloud_nks_create_node_pool` use AMD spec examples (`s2-g3a`, `c2-g3a`) and describe the Intel end of sale. When an Intel KVM spec (`-g3`, GPU specs excluded) is given in the KR region, the dry-run preview and the result carry a warning naming the AMD equivalent. The request is still sent as given: nothing is blocked or rewritten. The Government and Financial zones are unchanged.
+- `ncloud_add_route` / `ncloud_remove_route` list `TRANSITVPCCONNECT` as a target type in the zones with Transit VPC, with `targetNo` = `transitVpcConnectInstanceNo`. The API guide still lists only `NATGW | VPCPEERING | VGW`, but adding and removing such a route on a Spoke VPC route table works in the Public zone as of 2026-12-09.
+
+Checked live in the Public zone (read-only): in KR-2 the KVM spec list splits into 20 AMD specs and 38 others (20 Intel plus GPU), and every Intel standard, high-CPU and high-memory spec has a `-g3a` counterpart, for both servers and NKS.
+
 ## [3.3.0] - 2026-12-01
 
 > **IAM role management in all three zones.** The Sub Account tools for the Public and Financial zones could create and delete roles but not attach policies to them, so a role made through MCP granted nothing until finished in the console. All role operations of the Sub Account API guide are now available. The Government zone (Sub Account API v2) already had policy and target tools and now gets the remaining eleven role operations of its guide. Tool names are the same in every zone; IDs follow each API (`roleNo` in the Public and Financial zones, the role UUID `roleId` in the Government zone).

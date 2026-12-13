@@ -5,7 +5,23 @@ import { defineTool } from "./_tool.js";
 import { cidrMessage, maxLenMessage } from "./_messages.js";
 
 import { reqField } from "./_zod.js";
-export function registerRouteTableTools(server: McpServer, client: NcloudClient): void {
+
+export interface RouteTableToolOptions {
+  /** Transit VPC 를 등록하는 존(민간·금융)이면 경로 대상에 TRANSITVPCCONNECT 를 안내한다. */
+  transitVpc?: boolean;
+}
+
+export function registerRouteTableTools(server: McpServer, client: NcloudClient, opts: RouteTableToolOptions = {}): void {
+  // 경로 대상 TRANSITVPCCONNECT: 공식 가이드(addRoute/removeRoute, 2026-11-24 판)는 NATGW | VPCPEERING | VGW 만 적지만,
+  // 2026-12-09 민간존 실호출에서 Spoke VPC Route Table 에 추가·삭제가 성공했다(그 전에는 오류 908, Ncloud 티켓으로 수정 배포).
+  // 서버 오류 메시지의 다른 허용값(SSLVPN, POGW, ONPREMLINK)은 동작을 확인하지 않아 안내하지 않는다. 값 검증은 하지 않는다(z.string).
+  const targetTypes = opts.transitVpc ? "NATGW | VPCPEERING | VGW | TRANSITVPCCONNECT" : "NATGW | VPCPEERING | VGW";
+  const transitTypeNote = opts.transitVpc
+    ? ". TRANSITVPCCONNECT = Transit VPC Connect (routes a Spoke VPC to the Transit VPC; works via the API since 2026-12, not yet listed in the API guide)"
+    : "";
+  const targetNoDesc = opts.transitVpc
+    ? "Target instance number (for TRANSITVPCCONNECT: transitVpcConnectInstanceNo from ncloud_list_transit_vpc_connects)"
+    : "Target instance number";
   // ─── Query Tools ───────────────────────────────────────────────────────────
 
   defineTool(
@@ -79,10 +95,14 @@ export function registerRouteTableTools(server: McpServer, client: NcloudClient)
       destinationCidrBlock: z.string(reqField("destinationCidrBlock")).regex(/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\/\d{1,2}$/, {
         message: cidrMessage("destinationCidrBlock", "0.0.0.0/0"),
       }).describe("Destination CIDR block (e.g., 0.0.0.0/0)"),
-      targetTypeCode: z.string(reqField("targetTypeCode")).describe("Target type code (NATGW, VPCPEERING, VGW)"),
-      targetNo: z.string(reqField("targetNo")).describe("Target instance number"),
+      targetTypeCode: z.string(reqField("targetTypeCode")).describe(`Target type code: ${targetTypes}${transitTypeNote}`),
+      targetNo: z.string(reqField("targetNo")).describe(targetNoDesc),
       // 가이드 networking-vpc-routetable-addroute: routeList.N.targetName 은 Required(세 존 동일).
-      targetName: z.string(reqField("targetName")).describe("Target name (NAT Gateway / VPC Peering / VGW name)"),
+      targetName: z.string(reqField("targetName")).describe(
+        opts.transitVpc
+          ? "Target name (NAT Gateway / VPC Peering / VGW / Transit VPC Connect name; see ncloud_get_routes or ncloud_list_transit_vpc_connects)"
+          : "Target name (NAT Gateway / VPC Peering / VGW name)"
+      ),
     },
     async (params) => {
       const { routeTableNo, vpcNo, destinationCidrBlock, targetTypeCode, targetNo, targetName } = params;
@@ -202,8 +222,8 @@ export function registerRouteTableTools(server: McpServer, client: NcloudClient)
       destinationCidrBlock: z.string(reqField("destinationCidrBlock")).regex(/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\/\d{1,2}$/, {
         message: cidrMessage("destinationCidrBlock", "0.0.0.0/0"),
       }).describe("Destination CIDR block of the route to remove"),
-      targetTypeCode: z.string(reqField("targetTypeCode")).describe("Target type code (NATGW, VPCPEERING, VGW)"),
-      targetNo: z.string(reqField("targetNo")).describe("Target instance number"),
+      targetTypeCode: z.string(reqField("targetTypeCode")).describe(`Target type code: ${targetTypes}${transitTypeNote}`),
+      targetNo: z.string(reqField("targetNo")).describe(targetNoDesc),
       // 가이드 networking-vpc-routetable-removeroute: routeList.N.targetName Required(세 존 동일) — 없으면 900
       //   으로 경로를 지울 수 없었다(금융존 테스트 E-09). ncloud_get_routes 의 targetName 값을 그대로 넘긴다.
       targetName: z.string(reqField("targetName")).describe("Target name of the route (see ncloud_get_routes)"),

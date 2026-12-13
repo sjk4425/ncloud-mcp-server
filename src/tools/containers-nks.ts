@@ -6,6 +6,7 @@ import { L } from "./_messages.js";
 import { reqField } from "./_zod.js";
 import { dryRunPreview } from "./_dryrun.js";
 import { nksPathPrefix, type Zone } from "../client/endpoints.js";
+import { amdNote, CPU_VENDOR_DESC, filterSpecsByVendor, intelSpecWarning, kvmSpecExample, withWarnings } from "./_intel-spec.js";
 
 /**
  * NKS (Ncloud Kubernetes Service) API Tools
@@ -118,7 +119,8 @@ export function registerContainersNksTools(rawServer: McpServer, client: NcloudC
 - lbPrivateSubnetNo: Private LB subnet number (required — returns 400 without details if missing)
 - zoneCode: Required at cluster level when isRegional=false (default). Missing causes 400 without details.
 - nodePool.softwareCode: Must use FULL value from ncloud_nks_get_server_images including pipe and image number (e.g., SW.VSVR.OS.LNX64.UBNTU.SVR22.WRKND.G003|23215604)
-- nodePool.serverSpecCode: g3 spec code (e.g., c2-g3)
+- nodePool.serverSpecCode: g3 spec code (e.g., ${kvmSpecExample(zone, 1)})${amdNote(zone) ? `
+-${amdNote(zone)}` : ""}
 - nodePool.storageSize: 100~2000GB (required)
 
 **Server-side validations added 2026-09-17 (request fails with 400 if violated):**
@@ -163,7 +165,7 @@ export function registerContainersNksTools(rawServer: McpServer, client: NcloudC
         subnetNoList: z.array(z.number()).optional().describe("Subnet numbers for the node pool (multiple subnets)"),
         softwareCode: z.string().optional().describe("Server image code — use the value from ncloud_nks_get_server_images exactly as returned. KVM/G3 values include a pipe and image number (e.g., SW.VSVR.OS.LNX64.UBNTU.SVR22.WRKND.G003|23215604) — do NOT strip it; XEN values have no pipe (e.g., SW.VSVR.OS.LNX64.UBNTU.SVR2004.WRKND.B050)"),
         productCode: z.string().optional().describe("Server product code — XEN/G2 only (value from ncloud_nks_get_server_specs, e.g., SVR.VSVR.STAND.C002.M004.NET.SSD.B050.G002); not used for G3/KVM"),
-        serverSpecCode: z.string().optional().describe("Server spec code (KVM/G3 only, e.g., c2-g3. from ncloud_nks_get_server_specs)"),
+        serverSpecCode: z.string().optional().describe(`Server spec code (KVM/G3 only, e.g., ${kvmSpecExample(zone, 1)}. from ncloud_nks_get_server_specs)`),
         storageSize: z.number().optional().describe("Storage size in GB (KVM/G3 only, 100-2000, required for G3)"),
         labels: z.array(z.object({ key: z.string(), value: z.string() })).optional().describe("Node labels"),
         taints: z.array(z.object({ key: z.string(), value: z.string().optional(), effect: z.string() })).optional().describe("Node taints"),
@@ -233,8 +235,8 @@ export function registerContainersNksTools(rawServer: McpServer, client: NcloudC
       if (misplaced) {
         return {
           content: [{ type: "text" as const, text: L({
-            ko: `❌ nodePool "${misplaced.name || "(unnamed)"}"의 serverSpecCode 에 XEN 상품 코드(${misplaced.serverSpecCode})가 들어왔습니다.\n\nserverSpecCode 는 KVM(G3) 스펙 코드(예: c2-g3)용입니다. XEN(G2) 노드풀은 productCode 에 이 값을 넣으세요.`,
-            en: `❌ nodePool "${misplaced.name || "(unnamed)"}" serverSpecCode received a XEN product code (${misplaced.serverSpecCode}).\n\nserverSpecCode is for KVM (G3) spec codes (e.g. c2-g3). For a XEN (G2) node pool, pass this value as productCode.`,
+            ko: `❌ nodePool "${misplaced.name || "(unnamed)"}"의 serverSpecCode 에 XEN 상품 코드(${misplaced.serverSpecCode})가 들어왔습니다.\n\nserverSpecCode 는 KVM(G3) 스펙 코드(예: ${kvmSpecExample(zone, 1)})용입니다. XEN(G2) 노드풀은 productCode 에 이 값을 넣으세요.`,
+            en: `❌ nodePool "${misplaced.name || "(unnamed)"}" serverSpecCode received a XEN product code (${misplaced.serverSpecCode}).\n\nserverSpecCode is for KVM (G3) spec codes (e.g. ${kvmSpecExample(zone, 1)}). For a XEN (G2) node pool, pass this value as productCode.`,
           }) }],
           isError: true,
         };
@@ -286,6 +288,10 @@ export function registerContainersNksTools(rawServer: McpServer, client: NcloudC
       }
       // ─── End pre-validation ───────────────────────────────────────────────
 
+      const intelWarnings = (params.nodePool ?? [])
+        .map((np) => intelSpecWarning(np.serverSpecCode, zone, params.regionCode, "ncloud_nks_get_server_specs (cpuVendor=AMD)"))
+        .filter((w): w is string => !!w);
+
       const { dryRun, ...body } = params;
       if (dryRun) {
         return dryRunPreview({
@@ -313,12 +319,13 @@ export function registerContainersNksTools(rawServer: McpServer, client: NcloudC
                   en: "log.audit=true requires an active Cloud Log Analytics subscription (400 since 2026-09-17 otherwise).",
                 }) }
               : {}),
+            ...(intelWarnings.length ? { intelSpecWarnings: intelWarnings } : {}),
           },
         });
       }
 
       const result = await client.requestRaw("POST", `${base()}/clusters`, undefined, body);
-      return result;
+      return withWarnings(result, intelWarnings);
     }
   );
 
@@ -636,7 +643,7 @@ export function registerContainersNksTools(rawServer: McpServer, client: NcloudC
       // 금융존(XEN 전용)에서 serverSpecCode 에 XEN 상품 코드를 넣어 400 이 났다(금융존 테스트) — 라이브 재검증 대상.
       productCode: z.string().optional().describe("XEN/G2 only: server product code (value from ncloud_nks_get_server_specs, e.g., SVR.VSVR.STAND.C002.M004.NET.SSD.B050.G002). Not listed on the node-pool guide page but used by the create-cluster nodePool item"),
       subnetNoList: z.array(z.number()).optional().describe("Subnet numbers for the pool (must be among the cluster's subnets). Not listed on the node-pool guide page; without it the cluster subnets are used. Can be changed later with ncloud_nks_update_node_pool_subnet"),
-      serverSpecCode: z.string().optional().describe("KVM/G3 only: server spec code (e.g., c2-g3, from ncloud_nks_get_server_specs). For XEN pools use productCode instead"),
+      serverSpecCode: z.string().optional().describe(`KVM/G3 only: server spec code (e.g., ${kvmSpecExample(zone, 1)}, from ncloud_nks_get_server_specs). For XEN pools use productCode instead.${amdNote(zone)}`),
       storageSize: z.number().optional().describe("KVM/G3 only: storage size in GB (100-2000)"),
       autoscale: z.object({
         enabled: z.boolean().optional(),
@@ -655,12 +662,13 @@ export function registerContainersNksTools(rawServer: McpServer, client: NcloudC
       if (params.serverSpecCode && /^SVR\./i.test(params.serverSpecCode)) {
         return {
           content: [{ type: "text" as const, text: L({
-            ko: `❌ serverSpecCode 에 XEN 상품 코드(${params.serverSpecCode})가 들어왔습니다.\n\nserverSpecCode 는 KVM(G3) 스펙 코드(예: c2-g3)용입니다. XEN(G2) 노드풀은 productCode 에 이 값을 넣으세요.`,
-            en: `❌ serverSpecCode received a XEN product code (${params.serverSpecCode}).\n\nserverSpecCode is for KVM (G3) spec codes (e.g. c2-g3). For a XEN (G2) node pool, pass this value as productCode.`,
+            ko: `❌ serverSpecCode 에 XEN 상품 코드(${params.serverSpecCode})가 들어왔습니다.\n\nserverSpecCode 는 KVM(G3) 스펙 코드(예: ${kvmSpecExample(zone, 1)})용입니다. XEN(G2) 노드풀은 productCode 에 이 값을 넣으세요.`,
+            en: `❌ serverSpecCode received a XEN product code (${params.serverSpecCode}).\n\nserverSpecCode is for KVM (G3) spec codes (e.g. ${kvmSpecExample(zone, 1)}). For a XEN (G2) node pool, pass this value as productCode.`,
           }) }],
           isError: true,
         };
       }
+      const intelWarning = intelSpecWarning(params.serverSpecCode, zone, client.getRegionCode(), "ncloud_nks_get_server_specs (cpuVendor=AMD)");
       const { clusterUuid, dryRun, ...body } = params;
       if (dryRun) {
         // clusterUuid는 경로 세그먼트라 본문에 들어가지 않는다 — 프리뷰도 본문만 보여준다.
@@ -670,10 +678,11 @@ export function registerContainersNksTools(rawServer: McpServer, client: NcloudC
           method: "POST",
           requestParams: body,
           noun: { ko: "노드풀", en: "node pool" },
+          ...(intelWarning ? { notes: { intelSpecWarning: intelWarning } } : {}),
         });
       }
       const result = await client.requestRaw("POST", `${base()}/clusters/${clusterUuid}/node-pool`, undefined, body);
-      return result;
+      return withWarnings(result, intelWarning ? [intelWarning] : []);
     }
   );
 
@@ -916,18 +925,19 @@ export function registerContainersNksTools(rawServer: McpServer, client: NcloudC
   defineTool(
     server,
     "ncloud_nks_get_server_specs",
-    "List available server specifications for NKS cluster/node pool creation. Requires softwareCode (from ncloud_nks_get_server_images) and zoneCode or zoneNo.",
+    `List available server specifications for NKS cluster/node pool creation. Requires softwareCode (from ncloud_nks_get_server_images) and zoneCode or zoneNo.${amdNote(zone)}`,
     {
       softwareCode: z.string(reqField("softwareCode")).describe("Server image code (value from ncloud_nks_get_server_images)"),
       zoneCode: z.string().optional().describe("Zone code (see ncloud_get_zones). Required if zoneNo not provided."),
       zoneNo: z.string().optional().describe("Zone number. Required if zoneCode not provided."),
+      cpuVendor: z.enum(["AMD", "INTEL"]).optional().describe(CPU_VENDOR_DESC),
     },
     async (params) => {
       const queryParams: Record<string, string> = { softwareCode: params.softwareCode };
       if (params.zoneCode) queryParams.zoneCode = params.zoneCode;
       if (params.zoneNo) queryParams.zoneNo = params.zoneNo;
       const result = await client.requestRaw("GET", `${base()}/option/server-product-code`, queryParams);
-      return result;
+      return filterSpecsByVendor(result, params.cpuVendor);
     }
   );
 

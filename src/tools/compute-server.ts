@@ -5,6 +5,7 @@ import { defineTool } from "./_tool.js";
 import { L } from "./_messages.js";
 import { dryRunPreview } from "./_dryrun.js";
 import type { Zone } from "../client/endpoints.js";
+import { amdNote, CPU_VENDOR_DESC, filterSpecsByVendor, intelSpecWarning, kvmSpecExample } from "./_intel-spec.js";
 
 // 인스턴스 태그는 조회하지 않는다. 세 존 가이드의 getInstanceTagList 는 Classic Server API(compute-server) 문서뿐이고
 // VPC(/vserver/v2) 경로는 민간존·금융존 모두 404(에러 코드 300 URL not found)였다(금융존 테스트 E-05, 2026-10-30 민간존 실호출).
@@ -119,15 +120,18 @@ export function registerComputeServerTools(server: McpServer, client: NcloudClie
   defineTool(
     server,
     "ncloud_get_server_specs",
-    "List available server specifications (supports Gen2 XEN and Gen3 KVM). Use serverImageNo from ncloud_get_server_images to filter compatible specs.",
+    `List available server specifications (supports Gen2 XEN and Gen3 KVM). Use serverImageNo from ncloud_get_server_images to filter compatible specs.${amdNote(opts.zone)}`,
     {
       serverImageNo: z.string().optional().describe("Server image number to filter compatible specs (from ncloud_get_server_images)"),
-      serverSpecCodeList: z.array(z.string()).optional().describe("Filter by server spec codes (e.g., c2-g3, m2-g2-h100)"),
+      serverSpecCodeList: z.array(z.string()).optional().describe(`Filter by server spec codes (e.g., ${kvmSpecExample(opts.zone, 1)}, m2-g2-h100)`),
       hypervisorTypeCodeList: z.array(z.string()).optional().describe("Filter by hypervisor type (XEN | KVM)"),
       zoneCode: z.string().optional().describe("Filter by zone code"),
+      cpuVendor: z.enum(["AMD", "INTEL"]).optional().describe(CPU_VENDOR_DESC),
     },
     async (params) => {
-      return client.request("/vserver/v2/getServerSpecList", params);
+      const { cpuVendor, ...apiParams } = params;
+      const result = await client.request("/vserver/v2/getServerSpecList", apiParams);
+      return filterSpecsByVendor(result, cpuVendor, "serverSpecList");
     }
   );
 
@@ -149,12 +153,12 @@ export function registerComputeServerTools(server: McpServer, client: NcloudClie
   defineTool(
     server,
     "ncloud_create_server",
-    "Create a new server instance. For KVM (Gen3): use serverImageNo + serverSpecCode; for the boot volume (blockStorageMappingList order 0), prefer CB2 unless the user asks otherwise — CB2 is the recommended default for Gen3 KVM (volume type cannot be changed after creation). For XEN (Gen2): use serverImageProductCode + serverProductCode, or serverImageNo + serverSpecCode. Use dryRun=true to preview without creating.",
+    `Create a new server instance. For KVM (Gen3): use serverImageNo + serverSpecCode; for the boot volume (blockStorageMappingList order 0), prefer CB2 unless the user asks otherwise — CB2 is the recommended default for Gen3 KVM (volume type cannot be changed after creation). For XEN (Gen2): use serverImageProductCode + serverProductCode, or serverImageNo + serverSpecCode. Use dryRun=true to preview without creating.${amdNote(opts.zone)}`,
     {
       serverImageNo: z.string().optional().describe("Server image number from ncloud_get_server_images (required for KVM/Gen3)"),
       serverImageProductCode: z.string().optional().describe("Server image product code (legacy, XEN/RHV only)"),
       memberServerImageInstanceNo: z.string().optional().describe("Member server image instance number (custom image)"),
-      serverSpecCode: z.string().optional().describe("Server spec code from ncloud_get_server_specs (required for KVM/Gen3, e.g., c2-g3, s2-g3)"),
+      serverSpecCode: z.string().optional().describe(`Server spec code from ncloud_get_server_specs (required for KVM/Gen3, e.g., ${kvmSpecExample(opts.zone)})`),
       serverProductCode: z.string().optional().describe("Server product code (legacy, XEN/RHV only, use with serverImageProductCode)"),
       vpcNo: z.string().describe("VPC number"),
       subnetNo: z.string().describe("Subnet number"),
@@ -230,6 +234,8 @@ export function registerComputeServerTools(server: McpServer, client: NcloudClie
         }
       }
 
+      const intelWarning = intelSpecWarning(params.serverSpecCode, opts.zone, client.getRegionCode(), "ncloud_get_server_specs (cpuVendor=AMD)");
+
       if (dryRun) {
         // 리스트 파라미터가 `blockStorageMappingList.1.order` 형태로 평탄화된 뒤의
         // 최종 전송 객체를 보여준다 — 입력 구조를 그대로 찍으면 평탄화 결함을 놓친다.
@@ -241,6 +247,7 @@ export function registerComputeServerTools(server: McpServer, client: NcloudClie
           notes: {
             hint_KVM: L({ ko: "KVM(Gen3) 서버: serverImageNo + serverSpecCode 조합 필수", en: "KVM (Gen3) server: serverImageNo + serverSpecCode combination required" }),
             hint_XEN: L({ ko: "XEN(Gen2) 서버: serverImageProductCode + serverProductCode 또는 serverImageNo + serverSpecCode", en: "XEN (Gen2) server: serverImageProductCode + serverProductCode, or serverImageNo + serverSpecCode" }),
+            ...(intelWarning ? { intelSpecWarning: intelWarning } : {}),
           },
         });
       }
@@ -258,6 +265,7 @@ export function registerComputeServerTools(server: McpServer, client: NcloudClie
         VPC: params.vpcNo,
         서브넷: params.subnetNo,
         사설IP: instance?.privateIp ?? "pending",
+        ...(intelWarning ? { 경고: intelWarning } : {}),
       };
       return summary;
     }

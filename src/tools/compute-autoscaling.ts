@@ -6,6 +6,7 @@ import { defineTool } from "./_tool.js";
 import { reqField } from "./_zod.js";
 import { L, maxLenMessage } from "./_messages.js";
 import { dryRunPreview } from "./_dryrun.js";
+import { amdNote, intelSpecWarning, kvmSpecExample, withWarnings } from "./_intel-spec.js";
 
 // 파라미터 규칙은 세 존 가이드(compute-vautoscaling-*) 공통 — 2026-11-21 22개 오퍼레이션 전량 대조.
 // 존 차이는 putScheduledUpdateGroupAction 의 desiredCapacity(공공·금융존 Required) 하나뿐이다.
@@ -112,7 +113,7 @@ export function registerAutoScalingTools(server: McpServer, client: NcloudClient
       serverImageNo: z.string().optional().describe("Server image number — for a new (public) server image (required path for KVM/Gen3). One of serverImageProductCode / serverImageNo / memberServerImageInstanceNo is required."),
       memberServerImageInstanceNo: z.string().optional().describe("Member server image instance number — for a user-created server image. One of serverImageProductCode / serverImageNo / memberServerImageInstanceNo is required."),
       serverProductCode: z.string().optional().describe("Server product (spec) code — pair with serverImageProductCode (XEN/RHV). One of serverProductCode / serverSpecCode is required (the API rejects a request without a spec)."),
-      serverSpecCode: z.string().optional().describe("Server spec code — pair with serverImageNo or memberServerImageInstanceNo (KVM/Gen3, e.g. c2-g3, s2-g3). One of serverProductCode / serverSpecCode is required (the API rejects a request without a spec)."),
+      serverSpecCode: z.string().optional().describe(`Server spec code — pair with serverImageNo or memberServerImageInstanceNo (KVM/Gen3, e.g. ${kvmSpecExample(opts.zone)}). One of serverProductCode / serverSpecCode is required (the API rejects a request without a spec).${amdNote(opts.zone)}`),
       launchConfigurationName: z.string().max(255, {
         message: maxLenMessage("launchConfigurationName", 255),
       }).optional().describe("Launch configuration name (1-255 chars: lowercase letters, digits, '-'; auto-generated when omitted)"),
@@ -150,6 +151,7 @@ export function registerAutoScalingTools(server: McpServer, client: NcloudClient
         params.serverImageNo !== undefined ? `serverImageNo=${params.serverImageNo}` :
         `memberServerImageInstanceNo=${params.memberServerImageInstanceNo}`;
 
+      const intelWarning = intelSpecWarning(params.serverSpecCode, opts.zone, client.getRegionCode(), "ncloud_get_server_specs (cpuVendor=AMD)");
       const { dryRun, ...apiParams } = params;
       if (dryRun) {
         return dryRunPreview({
@@ -160,11 +162,12 @@ export function registerAutoScalingTools(server: McpServer, client: NcloudClient
           notes: {
             imageSource,
             serverSpec: params.serverSpecCode ?? params.serverProductCode,
+            ...(intelWarning ? { intelSpecWarning: intelWarning } : {}),
           },
         });
       }
       const result = await client.request("/vautoscaling/v2/createLaunchConfiguration", apiParams);
-      return result;
+      return withWarnings(result, intelWarning ? [intelWarning] : []);
     }
   );
 

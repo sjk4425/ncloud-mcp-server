@@ -277,7 +277,7 @@ export const TOOL_GROUPS: ToolGroup[] = [
       registerAcgTools(server, c);
       registerNetworkAclTools(server, c);
       registerNatGatewayTools(server, c);
-      registerRouteTableTools(server, c);
+      registerRouteTableTools(server, c, { transitVpc });
       registerVpcPeeringTools(server, c);
       registerNetworkInterfaceTools(server, c);
       registerLoadBalancerTools(server, c, { listenerCertificates: zone !== "gov" });
