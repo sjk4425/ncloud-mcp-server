@@ -35,14 +35,14 @@ describe("Global Edge — 도구 구성", () => {
     for (const n of [
       "ncloud_edge_list_profiles", "ncloud_edge_get_profile", "ncloud_edge_check_profile_name", "ncloud_edge_create_profile",
       "ncloud_edge_rename_profile", "ncloud_edge_delete_profile",
-      "ncloud_edge_list_edges", "ncloud_edge_get_edge", "ncloud_edge_create_edge", "ncloud_edge_edit_edge", "ncloud_edge_delete_edge",
+      "ncloud_edge_list_edges", "ncloud_edge_get_edge", "ncloud_edge_create_edge", "ncloud_edge_edit_edge", "ncloud_edge_set_logging", "ncloud_edge_delete_edge",
       "ncloud_edge_purge", "ncloud_edge_get_purge_request", "ncloud_edge_start_edge", "ncloud_edge_stop_edge",
       "ncloud_edge_get_edge_status", "ncloud_edge_get_edge_stats",
       "ncloud_edge_list_certificates", "ncloud_edge_provision_certificate", "ncloud_edge_get_certificate",
       "ncloud_edge_add_certificate_to_slot", "ncloud_edge_update_certificate_tls", "ncloud_edge_remove_certificates_from_slot",
       "ncloud_edge_delete_certificate",
     ]) expect(names).toContain(n);
-    expect(names).toHaveLength(24);
+    expect(names).toHaveLength(25);
   });
 });
 

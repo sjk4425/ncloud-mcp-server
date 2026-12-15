@@ -87,7 +87,15 @@ const networkSchema = z.object({
   port: z.number().int().min(1).max(65535).describe("DB port (e.g. 3306)"),
 });
 
-const LOG_TYPES = ["BIN", "SLOW_QUERY", "ERROR", "GENERAL"] as const;
+// 로그 타입(가이드 listLogs·exportLogs·batchDeleteLogs·updateLogConfig, 2026-11-24 판): AUDIT 는 Audit Log 를 쓰는 클러스터만.
+//   BIN 은 조회·내보내기만 — 삭제 불가, 로테이션 설정 대상도 아니다(updateLogConfig 에 BIN 키 → 400 InvalidParameter).
+const LOG_TYPES = ["BIN", "SLOW_QUERY", "ERROR", "GENERAL", "AUDIT"] as const;
+const ROTATION_LOG_TYPES = ["ERROR", "GENERAL", "SLOW_QUERY", "AUDIT"] as const;
+// exportBackup·exportLogs 가이드: uploadPath 는 영문·숫자·'.'·'_'·'/'·'-' 조합, 생략 시 버킷 루트.
+const uploadPathSchema = (example: string) =>
+  z.string().regex(/^[A-Za-z0-9._\/-]+$/, {
+    message: "Invalid parameter: uploadPath allows only letters, digits, '.', '_', '/' and '-'.",
+  }).optional().describe(`Path inside the bucket — letters, digits, '.', '_', '/', '-' (default: bucket root, e.g. ${example})`);
 const PERMISSIONS = ["READ", "CRUD", "DDL"] as const;
 const OPERATION_TYPES = ["CREATE", "UPDATE", "DELETE"] as const;
 const RESOURCE_TYPES = ["clusters", "imported-backups", "backups", "users", "databases", "config", "logs", "processes"] as const;
@@ -353,7 +361,7 @@ export function registerDatabaseServerlessTools(server: McpServer, client: Nclou
       clusterName: clusterNameSchema,
       backupName: backupNameSchema.describe("Backup name (from ncloud_serverless_list_backups)"),
       bucketName: z.string(reqField("bucketName")).describe("Destination Object Storage bucket"),
-      uploadPath: z.string().optional().describe("Path inside the bucket (default root, e.g. backups/2026)"),
+      uploadPath: uploadPathSchema("backups/2026"),
     },
     async (params) => {
       const body: Record<string, unknown> = { bucketName: params.bucketName };
@@ -567,7 +575,7 @@ export function registerDatabaseServerlessTools(server: McpServer, client: Nclou
   defineTool(
     server,
     "ncloud_serverless_list_config_parameters",
-    "List DB parameters with defaultValue, currentValue (null = unchanged), allowed range/list and whether they are dynamic — changeable without restart (GET /mysql/v1/clusters/{clusterName}/config/parameters).",
+    "List DB parameters with defaultValue, currentValue (absent or null = default; since 2026-11-24 fields with no value are omitted), allowed range/list and whether they are dynamic — changeable without restart (GET /mysql/v1/clusters/{clusterName}/config/parameters).",
     { clusterName: clusterNameSchema, name: z.string().optional().describe("Only this parameter"), ...pageParams },
     async (params) => { const { clusterName, ...q } = params; return call("GET", withQuery(`${clusterPath(clusterName)}/config/parameters`, q)); }
   );
@@ -608,7 +616,7 @@ export function registerDatabaseServerlessTools(server: McpServer, client: Nclou
   defineTool(
     server,
     "ncloud_serverless_get_log_config",
-    "Get log rotation settings per log type (GET /mysql/v1/clusters/{clusterName}/log-config): rotations[BIN|SLOW_QUERY|ERROR|GENERAL] → rotationType DAILY|SIZE, fileCount, megaBytes. " +
+    "Get log rotation settings per log type (GET /mysql/v1/clusters/{clusterName}/log-config): rotations[ERROR|GENERAL|SLOW_QUERY|AUDIT (only when Audit Log is enabled)] → rotationType DAILY|SIZE, fileCount, megaBytes (fields with no value may be omitted instead of null). " +
       "Sub Account permission: View/getDBServiceLogConfig (since 2026-11-24; it used to require Change/changeDBServiceLogConfig).",
     { clusterName: clusterNameSchema },
     async (params) => call("GET", `${clusterPath(params.clusterName)}/log-config`)
@@ -621,7 +629,7 @@ export function registerDatabaseServerlessTools(server: McpServer, client: Nclou
       "Sub Account permission: Change/changeDBServiceLogConfig (managed policy NCP_VPC_CLOUD_DB_SERVERLESS_MANAGER).",
     {
       clusterName: clusterNameSchema,
-      rotations: z.partialRecord(z.enum(LOG_TYPES), rotationSchema).refine((r) => Object.keys(r).length > 0, { message: "rotations must not be empty" }).describe("logType → rotation settings (only the given types change)"),
+      rotations: z.partialRecord(z.enum(ROTATION_LOG_TYPES), rotationSchema).refine((r) => Object.keys(r).length > 0, { message: "rotations must not be empty" }).describe("logType (ERROR | GENERAL | SLOW_QUERY | AUDIT) → rotation settings. Only the given types change, and each given type is replaced as a whole (rotationType and fileCount required). BIN has no rotation setting (400). AUDIT only on clusters with Audit Log enabled, otherwise 400 InvalidState"),
     },
     async (params) => call("PATCH", `${clusterPath(params.clusterName)}/log-config`, { rotations: params.rotations }),
     { annotations: { destructiveHint: false, idempotentHint: true } }
@@ -658,7 +666,7 @@ export function registerDatabaseServerlessTools(server: McpServer, client: Nclou
       instanceName: instanceNameSchema,
       logs: z.array(logRef).min(1).max(10).describe("Log files to export (1-10)"),
       bucketName: z.string(reqField("bucketName")).describe("Destination bucket"),
-      uploadPath: z.string().optional().describe("Path inside the bucket (default root, e.g. logs/2026)"),
+      uploadPath: uploadPathSchema("logs/2026"),
     },
     async (params) => {
       const body: Record<string, unknown> = { logs: params.logs, bucketName: params.bucketName };
@@ -697,7 +705,10 @@ export function registerDatabaseServerlessTools(server: McpServer, client: Nclou
   defineTool(
     server,
     "ncloud_serverless_get_operation",
-    "Get an asynchronous operation (the 16 documented get*Operation endpoints, routed by resourceType): done, metadata.operationType/resourceType/progress, results (cluster operations only), error, failures (batch). Poll until done=true; success = done and no error.",
+    "Get an asynchronous operation (the 16 documented get*Operation endpoints, routed by resourceType): done, metadata.operationType/resourceType/progress, " +
+      "results (clusters, users, databases — request index → {name}, applied items only; present only when done without error), " +
+      "error (single failure, or InternalServerError with no results/failures), failures (batch: per-index items MySQL rejected during execution; no error then). Log operations return only error. " +
+      "Poll until done=true. Success = done && no error && no failures; partial success = done && results && failures.",
     {
       resourceType: resourceTypeParam,
       operationId: operationIdSchema,

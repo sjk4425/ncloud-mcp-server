@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.5.0] - 2026-12-15
+
+> **Global Edge logging and error reporting, Cloud DB for Serverless release-note follow-ups, and better retry hints for every service.**
+
+### Added
+- `ncloud_edge_set_logging` turns Global Edge logging on or off, or changes its bucket and prefix, without rebuilding the whole edge. It reads the edge, replaces only `distributionConfig.edgeLogging`, drops the read-only `productType`, and sends the edit. It sends nothing when logging is already as requested (an edit redeploys the edge), and it refuses while the edge is not `RUNNING`. `dryRun` shows the body.
+
+### Changed
+- Global Edge log `bucketPrefix` is checked before the call: letters, digits and `/` only. The API rejects `-` and `_` with `400 0040 Field validation Error`, which does not name the field. This applies to `ncloud_edge_create_edge`, to the configuration given to `ncloud_edge_edit_edge`, and to the new tool. The `ncloud_edge_edit_edge` description now says that an edit overwrites the whole configuration and redeploys the edge for 8-10 minutes, and that `productType` is not an edit field.
+- Cloud DB for Serverless:
+  - Log tools accept the `AUDIT` log type (clusters with Audit Log enabled).
+  - `ncloud_serverless_update_log_config` accepts only `ERROR`, `GENERAL`, `SLOW_QUERY` and `AUDIT`. The API rejects `BIN`.
+  - `uploadPath` of `ncloud_serverless_export_logs` and `ncloud_serverless_export_backup` is checked against the guide's rule: letters, digits, `.`, `_`, `/`, `-`.
+  - The `ncloud_serverless_get_operation` description now covers `results` for user and database operations. A batch with `failures` is no longer described as a success.
+  - The `ncloud_serverless_list_config_parameters` and `ncloud_serverless_get_log_config` descriptions say that fields with no value may now be omitted instead of returned as `null`.
+
+### Fixed
+- Error messages keep the service error code of Global Edge-style bodies (`{ status, code: "0040", message }`). Before, they showed the HTTP status instead. A trace ID in the body is shown when the header has none.
+- "Retryable" hints for errors that only mean "busy right now":
+  - These now say yes: Global Edge `0032` while the edge redeploys, Server `3001008` (storage being manipulated), Auto Scaling `1250700` (scaling in progress), Init Script `1101062` (server doing something else) and the standard `ResourceInUse`. Wording such as "being …ed", "in progress" and "진행 중" counts as well.
+  - Permission and business rejections that arrive as HTTP 500, such as Billing's "cannot call the discount API", now say no.
+
 ## [3.4.0] - 2026-12-13
 
 > **AMD server specs in KR-1/KR-2, and Transit VPC Connect as a route target.** Ncloud ends sale of KVM Intel server specs in the Public zone's KR-1 and KR-2 on 2026-12-28 (Ncloud notices 2345 for servers and 2350 for NKS). The tools that pick a server spec now point to the AMD specs, and warn when an Intel spec is given.

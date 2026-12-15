@@ -48,7 +48,24 @@ export function stripHtml(text: string): string {
  *     (권한 부족과 같은 코드라 재시도해도 계속 나면 권한 문제).
  *   5001130 Config Group in use exists — 연결된 Cache 인스턴스 삭제가 진행 중일 때, 삭제 완료 후 재시도로 성공.
  */
-const TRANSIENT_STATE_CODES = new Set(["1009022", "1100031", "1018005", "1000034", "5001130"]);
+const TRANSIENT_STATE_CODES = new Set([
+  "1009022", "1100031", "1018005", "1000034", "5001130",
+  // 2026-12-15 사용자 워크스페이스 실측: 작업 진행 중이라 거부 → 작업이 끝나면 같은 요청 성공.
+  //   3001008 Server: The storage allocated to the server is being manipulated (스냅샷 작업 중 정지 요청)
+  //   1250700 Auto Scaling: scaling action is in progress (스케일링 중 삭제)
+  //   1101062 Init Script: the server using it is doing something else (사용 서버 작업 중 삭제)
+  "3001008", "1250700", "1101062",
+  // Ncloud 표준 표현(v2) errorCode — 문자열이라 숫자 코드와 겹치지 않는다. Cloud DB Serverless 409 ResourceInUse
+  //   (복원·콘솔 삭제 진행 중). Conflict 는 상품별 의미가 달라(Serverless: 하위 리소스 남음) 넣지 않는다.
+  "ResourceInUse",
+]);
+
+/**
+ * 상품 조건이 붙는 상태 전이 코드. Global Edge `0032` "현재 Edge 상태는 변경할 수 없습니다"(403)는 엣지 재배포
+ * (PUBLISHING, 실측 8~10분) 중의 수정 거부이고 RUNNING 이 된 뒤 같은 요청이 성공한다(2026-12-15 실측).
+ * 짧은 숫자 코드라 다른 상품과 겹칠 수 있어 본문 `product` 로 한정한다.
+ */
+const TRANSIENT_PRODUCT_CODES: Record<string, ReadonlySet<string>> = { "Global Edge": new Set(["0032"]) };
 
 /**
  * analytics 봉투(`{ code, message, result }`)의 업무 검증 코드 하한. CDSS·SES 는 업무 거절도 HTTP 500 으로 주는데
@@ -61,15 +78,27 @@ const ANALYTICS_BUSINESS_CODE_MIN = 10000;
  * 5xx 로 와도 재시도로 바뀌지 않는 입력 오류 문구. PostgreSQL 은 없는 상품 코드(5001234 "The product code could not be
  * found")를 HTTP 500 으로 돌려준다(민간존 2026-10-30, MySQL 은 같은 코드를 400 으로 준다).
  */
-const PERMANENT_MESSAGE = /could not be found|does not exist|is not valid|is invalid|already exists?/i;
+// Billing 2300 "You cannot call the discount API."(HTTP 500)처럼 5xx 로 오는 권한·업무 거부도 재시도로 바뀌지 않는다.
+const PERMANENT_MESSAGE = /could not be found|does not exist|is not valid|is invalid|already exists?|cannot call|not authorized|permission denied/i;
+
+/**
+ * 작업 진행·상태 전이 문구. 동사를 나열하면(being added|deleted…) `being manipulated` 같은 변형을 놓쳐
+ * `being <과거분사>` 로 일반화했다. "in use" 는 "already in use"(이름 중복 등 영구 오류)와 섞여 넣지 않는다.
+ */
+const TRANSIENT_MESSAGE =
+  /try again|temporarily unavailable|잠시 후|일시적|not in operational state|status is not operational|cannot be controlled|being \w+ed\b|in progress|doing something else|is (currently )?busy|진행 ?중|상태는 변경할 수 없습니다/i;
 
 /** 일시적 오류로 보이면 true — 상태코드(429/5xx), 상태 전이 에러 코드, 또는 "잠시 후 다시 시도"·상태 전이 류 문구. */
-function looksRetryable(status: number, message: string, code?: string, businessError = false): boolean {
+function looksRetryable(status: number, message: string, code?: string, businessError = false, product?: string): boolean {
   if (status === 429) return true;
   if (code !== undefined && TRANSIENT_STATE_CODES.has(code)) return true;
+  if (code !== undefined && product !== undefined && TRANSIENT_PRODUCT_CODES[product]?.has(code)) return true;
   if (status >= 500 && status < 600 && !businessError && !PERMANENT_MESSAGE.test(message)) return true;
-  return /try again|temporarily unavailable|잠시 후|일시적|not in operational state|status is not operational|cannot be controlled|being (added|deleted|operated|created|changed)/i.test(message);
+  return TRANSIENT_MESSAGE.test(message);
 }
+
+/** 테스트 전용 — 재시도 판정 표를 고정한다. */
+export const _looksRetryable = looksRetryable;
 
 export interface NcloudClientConfig {
   accessKey: string;
@@ -208,16 +237,26 @@ export class NcloudClient {
    * 실패 메시지용 진단 정보를 모은다 (F-02). 성공 응답에만 있던 추적 정보(requestId)를
    * 실패 경로에도 싣는다 — 문의·사후 분석에 필요한 것은 실패했을 때의 ID다.
    */
-  private buildDiag(status: number, message: string, ctx: RequestContext | undefined, details?: string, code?: string, businessError = false): ApiFailureDiag {
+  private buildDiag(
+    status: number,
+    message: string,
+    ctx: RequestContext | undefined,
+    details?: string,
+    code?: string,
+    businessError = false,
+    body?: { product?: unknown; traceId?: unknown }
+  ): ApiFailureDiag {
     const h = ctx?.headers;
+    const product = typeof body?.product === "string" ? body.product : undefined;
     const diag: ApiFailureDiag = {
       status,
-      retryable: looksRetryable(status, message, code, businessError),
+      retryable: looksRetryable(status, message, code, businessError, product),
       timestamp: new Date().toISOString(),
     };
     if (ctx?.request) diag.request = ctx.request;
     const requestId = h?.get("x-ncp-apigw-request-id") ?? undefined;
-    const traceId = h?.get("x-ncp-trace-id") ?? undefined;
+    // Global Edge 등은 본문에도 traceId 를 싣는다 — 헤더가 없을 때 대신 쓴다.
+    const traceId = h?.get("x-ncp-trace-id") ?? (typeof body?.traceId === "string" && body.traceId ? body.traceId : undefined);
     if (requestId) diag.requestId = requestId;
     if (traceId) diag.traceId = traceId;
     if (details && details !== message) diag.details = stripHtml(details);
@@ -462,7 +501,7 @@ export class NcloudClient {
       const message = stripHtml(String(rawMessage ?? ""));
       // 코드 필드가 없는 본문(예: Outbound Mailer 403 { error: { message } })은 "undefined" 대신 줄 생략(E-08).
       const codeText = code === undefined || code === null || code === "" ? undefined : String(code);
-      const diag = this.buildDiag(status, message, ctx, typeof details === "string" ? details : undefined, codeText, businessError);
+      const diag = this.buildDiag(status, message, ctx, typeof details === "string" ? details : undefined, codeText, businessError, body);
       throw new Error(msg.apiFailure(codeText, message, diag));
     };
 
@@ -514,9 +553,13 @@ export class NcloudClient {
     // Format 4: REST/Spring식 플랫 에러 — { message, (statusCode|status|error) }
     // NKS 계열(예: /vnks/v2/addon-configs)이 이 형태. body.error가 문자열("Bad Request")이라
     // Format 1에서 객체로 구조분해하면 errorCode/message가 undefined가 되던 문제를 여기서 처리한다.
+    // Global Edge 는 `{ traceId, path, product, status, code: "0040", message }` — 문자열 `code` 가 서비스 에러 코드다
+    // (숫자 code 는 위 Format 3). 예전에는 status(400) 를 코드로 써서 "0040"·"0032" 가 사라졌다(2026-12-15 보고).
     if (typeof body.message === "string" && body.message.length > 0) {
       const code =
-        body.statusCode ?? body.status ?? (typeof body.error === "string" ? body.error : status);
+        typeof body.code === "string" && body.code
+          ? body.code
+          : body.statusCode ?? body.status ?? (typeof body.error === "string" ? body.error : status);
       return raise(code, body.message);
     }
 

@@ -23,6 +23,30 @@ import { dryRunPreview } from "./_dryrun.js";
  *   certificates  GET|POST /api/v1/certificate/provisioning · GET|DELETE|POST /api/v1/certificate/provisioning/{slotId}
  *                 PUT /api/v1/certificate/provisioning/{slotId}/certificates/tls · DELETE …/{slotId}/certificates
  */
+/**
+ * 로그 `bucketPrefix` 허용 문자 — 가이드에는 규칙이 없지만 2026-12-15 민간존 실측: `edgelog`·`log/sample` 200,
+ * `ge-vod-log`·`ge_vod_log` 은 400 `0040 Field validation Error`(필드 정보 없음). 콘솔도 `-`·`_` 를 거부한다.
+ * 대문자·길이·앞뒤 슬래시는 확인하지 않아 막지 않는다.
+ */
+const BUCKET_PREFIX_RE = /^[A-Za-z0-9/]+$/;
+const bucketPrefixMessage = () =>
+  L({
+    ko: "잘못된 파라미터: 로그 bucketPrefix 는 영문·숫자·'/' 만 쓸 수 있습니다. '-'·'_' 는 API 가 400 0040 Field validation Error(필드 정보 없음)로 거부합니다.",
+    en: "Invalid parameter: the log bucketPrefix allows only letters, digits and '/'. '-' and '_' are rejected by the API with 400 0040 Field validation Error (no field details).",
+  });
+const bucketPrefixSchema = () =>
+  z.string().regex(BUCKET_PREFIX_RE, { message: bucketPrefixMessage() });
+
+/** 엣지 수정(PUT) 본문 필드 — 조회 응답의 `productType` 등은 수정 본문이 아니다(엣지 생성 본문과 같은 최상위 키). */
+const EDGE_EDIT_KEYS = [
+  "profileId", "edgeName", "distributionConfig", "originalCopyConfig", "cachingConfig",
+  "managedRule", "headerPolicies", "optimizationConfig", "accessControl",
+] as const;
+
+const REDEPLOY_NOTE =
+  "A successful edit redeploys the edge (status PUBLISHING, observed 8-10 minutes) even if nothing changed; edits during that time fail with 403 code 0032 — wait until ncloud_edge_get_edge_status returns RUNNING, then retry. " +
+  "A 400 code 0040 Field validation Error does not name the field; a '-' or '_' in the log bucketPrefix is a common cause.";
+
 export function registerGlobalEdgeTools(server: McpServer, client: NcloudClient): void {
   // ─── Profile Tools ─────────────────────────────────────────────────────────
 
@@ -153,7 +177,7 @@ export function registerGlobalEdgeTools(server: McpServer, client: NcloudClient)
       certificateSlotId: z.number().optional().describe("Certificate slot ID (required for CUSTOM_DOMAIN served over HTTPS; see ncloud_edge_list_certificates)"),
       edgeLoggingBucketName: z.string().optional().describe("Enable edge logging into this Object Storage bucket (omit to disable logging)"),
       edgeLoggingRegion: osRegionSchema.optional().describe("Region of the edge-logging bucket (default KR)"),
-      edgeLoggingBucketPrefix: z.string().optional().describe("Log path prefix inside the logging bucket"),
+      edgeLoggingBucketPrefix: bucketPrefixSchema().optional().describe("Log path prefix inside the logging bucket — letters, digits and '/' only ('-' and '_' are rejected by the API, observed 2026-12-15), e.g. log/sample"),
       originType: z.enum(["OBJECT_STORAGE", "LOAD_BALANCER", "API_GATEWAY", "CUSTOM"]).describe("Origin server type"),
       originRegion: osRegionSchema.optional().describe("Origin region (required for OBJECT_STORAGE or LOAD_BALANCER)"),
       originBucketName: z.string().optional().describe("Origin bucket name (required for OBJECT_STORAGE)"),
@@ -299,7 +323,9 @@ export function registerGlobalEdgeTools(server: McpServer, client: NcloudClient)
   defineTool(
     server,
     "ncloud_edge_edit_edge",
-    "Edit an existing Global Edge CDN edge configuration. Provide the full edge configuration as a JSON object (same shape as the create body: profileId, edgeName, distributionConfig, originalCopyConfig, cachingConfig, managedRule, headerPolicies, optimizationConfig, accessControl). regionType and serviceDomain cannot change — pass their current values.",
+    "Edit an existing Global Edge CDN edge configuration. Provide the full edge configuration as a JSON object (same shape as the create body: profileId, edgeName, distributionConfig, originalCopyConfig, cachingConfig, managedRule, headerPolicies, optimizationConfig, accessControl) — the API overwrites the whole configuration. " +
+      "regionType and serviceDomain cannot change — pass their current values. productType in the ncloud_edge_get_edge result is not an edit field. To change only the log settings use ncloud_edge_set_logging. " +
+      REDEPLOY_NOTE,
     {
       edgeId: z.number(reqField("edgeId")).describe("Edge ID to edit"),
       configuration: z.string(reqField("configuration")).describe("Full edge configuration as JSON string (get current config from ncloud_edge_get_edge, modify, and pass here)"),
@@ -314,8 +340,91 @@ export function registerGlobalEdgeTools(server: McpServer, client: NcloudClient)
           isError: true,
         };
       }
+      // API 는 0040 만 주고 필드를 알려주지 않는다 — 알려진 원인(로그 prefix 특수문자)은 호출 전에 잡는다.
+      const prefix = config?.distributionConfig?.edgeLogging?.bucketPrefix;
+      if (typeof prefix === "string" && prefix !== "" && !BUCKET_PREFIX_RE.test(prefix)) {
+        return { content: [{ type: "text" as const, text: `${bucketPrefixMessage()} (distributionConfig.edgeLogging.bucketPrefix = "${prefix}")` }], isError: true };
+      }
 
       return client.putRequest(`/api/v1/cdn-edges/${params.edgeId}`, config);
+    }
+  );
+
+  defineTool(
+    server,
+    "ncloud_edge_set_logging",
+    "Turn edge logging on or off, or change its bucket/prefix, without rebuilding the whole edge configuration: reads the edge (GET /api/v1/cdn-edges/{edgeId}), replaces only distributionConfig.edgeLogging, and PUTs the edit fields back (productType is dropped). " +
+      "Skips the PUT and reports 'no change' when the logging settings are already as requested, and refuses while the edge is not RUNNING. " +
+      REDEPLOY_NOTE +
+      " Use dryRun=true to see the body without editing.",
+    {
+      edgeId: z.number(reqField("edgeId")).describe("Edge ID"),
+      enabled: z.boolean(reqField("enabled")).describe("true: send edge logs to Object Storage; false: turn logging off"),
+      bucketName: z.string().optional().describe("Logging bucket name. Required when enabling unless the edge already has one"),
+      region: z.enum(["KR", "USWN", "SGN", "JPN", "DEN"]).optional().describe("Region of the logging bucket (default: current value, else KR)"),
+      bucketPrefix: bucketPrefixSchema().optional().describe("Log path prefix inside the bucket — letters, digits and '/' only (e.g. log/sample). Default: current value"),
+      dryRun: z.boolean().optional().default(false).describe("If true, return the PUT body without editing"),
+    },
+    async (params) => {
+      const unwrap = (r: any) => (r && typeof r === "object" && "result" in r ? r.result : r);
+      const edge = unwrap(await client.requestRaw("GET", `/api/v1/cdn-edges/${params.edgeId}`));
+      if (!edge || typeof edge !== "object" || !edge.distributionConfig) {
+        return { content: [{ type: "text" as const, text: L({ ko: `엣지 [${params.edgeId}] 설정을 읽지 못했습니다.`, en: `Could not read the configuration of edge [${params.edgeId}].` }) }], isError: true };
+      }
+      const current = edge.distributionConfig.edgeLogging ?? { enabled: false };
+      let next: any;
+      if (params.enabled) {
+        const bucketName = params.bucketName ?? current.objectStorage?.bucketName;
+        if (!bucketName) {
+          return { content: [{ type: "text" as const, text: L({ ko: "잘못된 파라미터: 로그를 켜려면 bucketName 이 필요합니다(현재 설정에 버킷이 없음).", en: "Invalid parameter: bucketName is required to enable logging (the edge has no logging bucket yet)." }) }], isError: true };
+        }
+        const prefix = params.bucketPrefix ?? current.bucketPrefix ?? null;
+        if (typeof prefix === "string" && prefix !== "" && !BUCKET_PREFIX_RE.test(prefix)) {
+          return { content: [{ type: "text" as const, text: `${bucketPrefixMessage()} (current bucketPrefix = "${prefix}" — pass a new bucketPrefix)` }], isError: true };
+        }
+        next = { enabled: true, bucketPrefix: prefix, objectStorage: { region: params.region ?? current.objectStorage?.region ?? "KR", bucketName } };
+      } else {
+        next = { enabled: false };
+      }
+
+      const same = params.enabled
+        ? current.enabled === true &&
+          (current.bucketPrefix ?? null) === next.bucketPrefix &&
+          current.objectStorage?.bucketName === next.objectStorage.bucketName &&
+          (current.objectStorage?.region ?? "KR") === next.objectStorage.region
+        : current.enabled !== true;
+      if (same) {
+        return { changed: false, edgeId: params.edgeId, edgeLogging: current, note: "Logging is already set as requested — no edit sent (an edit would redeploy the edge)." };
+      }
+
+      const body: Record<string, unknown> = {};
+      for (const k of EDGE_EDIT_KEYS) if (k in edge) body[k] = edge[k];
+      body.distributionConfig = { ...edge.distributionConfig, edgeLogging: next };
+
+      if (params.dryRun) {
+        return dryRunPreview({
+          label: "🔍 Dry-Run Preview: Global Edge Logging",
+          endpoint: `/api/v1/cdn-edges/${params.edgeId}`,
+          method: "PUT",
+          requestParams: body,
+          noun: { ko: "엣지", en: "edge" },
+          notes: { before: current, after: next, redeploy: "PUBLISHING ~8-10 min after the edit" },
+        });
+      }
+
+      const status = unwrap(await client.requestRaw("GET", `/api/v1/cdn-edges/${params.edgeId}/status`));
+      if (typeof status === "string" && status !== "RUNNING") {
+        return {
+          content: [{ type: "text" as const, text: L({
+            ko: `엣지 [${params.edgeId}] 상태가 ${status} 라 지금은 수정할 수 없습니다(배포 중이면 403 0032). ncloud_edge_get_edge_status 가 RUNNING 이 된 뒤 다시 실행하세요.`,
+            en: `Edge [${params.edgeId}] is ${status}, so it cannot be edited now (403 0032 while publishing). Retry after ncloud_edge_get_edge_status returns RUNNING.`,
+          }) }],
+          isError: true,
+        };
+      }
+
+      const result = await client.putRequest(`/api/v1/cdn-edges/${params.edgeId}`, body);
+      return { changed: true, edgeId: params.edgeId, before: current, after: next, note: "The edge is redeploying (PUBLISHING, ~8-10 min). Check ncloud_edge_get_edge_status.", raw: result };
     }
   );
 
